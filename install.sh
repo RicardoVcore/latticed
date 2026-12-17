@@ -7,6 +7,7 @@ readonly REQUIRED_CODENAME="trixie"
 TARGET_USER="${SUDO_USER:-$USER}"
 TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 SCRIPT_PATH="$(readlink -f "$0")"
+REPO_DIR="$(dirname "$SCRIPT_PATH")"
 PROFILE="$TARGET_HOME/.profile"
 touch "$PROFILE"
 
@@ -14,12 +15,15 @@ log(){ printf '\n[Latticed] %s\n' "$*"; }
 die(){ printf '\n[ERROR] %s\n' "$*" >&2; exit 1; }
 trap 'die "Installation failed near line $LINENO. Fix the error and rerun; completed package steps are safe to repeat."' ERR
 
-# Make sure the invoking user can actually use sudo. A minimal Debian install
-# often ships without sudo, or with the first user missing from the sudo group.
-# We may also be in a login session that predates the group being added, in
-# which case sudo still refuses. In every case we fix it and re-exec with the
-# group active (sg), so the user never installs sudo or logs out and in by hand.
+# Make sure the invoking user can actually use sudo. Non-interactive (no tty,
+# e.g. the firstboot systemd unit): require passwordless sudo, never bootstrap
+# or relaunch. Interactive: prompt via sudo -v if that works; otherwise bootstrap
+# with su - and relaunch via sg sudo (a login session may predate the group).
 ensure_sudo(){
+  if [[ ! -t 0 ]]; then
+    sudo -n true 2>/dev/null || die "sudo needs passwordless access for '$TARGET_USER' (the preseed drop-in /etc/sudoers.d/90-latticed-firstboot should provide it)"
+    return 0
+  fi
   # Already works (prompts for the password if needed).
   if command -v sudo >/dev/null 2>&1 && sudo -v; then
     return 0
@@ -44,6 +48,9 @@ source /etc/os-release
 case "$(dpkg --print-architecture)" in amd64|arm64) ;; *) die "Noctalia's Debian repository currently supports amd64 and arm64 only." ;; esac
 
 log "Installing base desktop and applications"
+# Finish packages left half-configured by an interrupted earlier run (e.g. a killed
+# install). No-op when dpkg is clean; without it apt refuses to run.
+sudo dpkg --configure -a
 sudo apt-get update
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl wget gnupg git build-essential procps file unzip labwc chromium filezilla imagemagick network-manager network-manager-gnome pipewire pipewire-pulse wireplumber xdg-desktop-portal xdg-desktop-portal-wlr polkitd pkexec dbus-user-session fonts-noto fonts-noto-color-emoji
 
@@ -141,11 +148,8 @@ log "Configuring Labwc + Noctalia"
 LABWC_DIR="$TARGET_HOME/.config/labwc"
 mkdir -p "$LABWC_DIR"
 if [[ -f "$LABWC_DIR/autostart" && ! -f "$LABWC_DIR/autostart.latticed-backup" ]]; then cp -a "$LABWC_DIR/autostart" "$LABWC_DIR/autostart.latticed-backup"; fi
-cat > "$LABWC_DIR/autostart" <<'AUTOSTART'
-#!/bin/sh
-noctalia >/tmp/noctalia.log 2>&1 &
-AUTOSTART
-chmod +x "$LABWC_DIR/autostart"
+# Copy the dotfiles tree into $HOME; existing files are overwritten (autostart is backed up above).
+cp -a "$REPO_DIR/dotfiles/." "$TARGET_HOME/"
 
 # Start the Wayland desktop automatically after logging in on tty1. No display
 # manager is installed, so this is what brings up labwc (which in turn launches
